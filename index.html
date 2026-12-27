@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PDF Reader</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#b3261e">
+<meta name="claude:search" content="A PDF reader in the browser. Open a PDF from your phone or computer, scroll through pages, zoom, jump to a page, search text, rotate and use night reading. Also called a PDF viewer.">
+<style>
+:root{--bg:#e6e9ee;--bar:#fff;--ink:#17212f;--line:#c9cfd8;--accent:#b3261e;--on:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161c;--bar:#1d232c;--ink:#e8ecf2;--line:#384150;--accent:#ff8a80;--on:#1d232c;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#12161c;--bar:#1d232c;--ink:#e8ecf2;--line:#384150;--accent:#ff8a80;--on:#1d232c;color-scheme:dark}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);background:var(--bar);z-index:10}
+header{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--bar);border-bottom:1px solid var(--line);padding:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+button,input,.open{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:6px;min-height:40px;padding:6px 11px}
+.open{background:var(--accent);color:var(--on);border:0;cursor:pointer;display:inline-flex;align-items:center}
+:focus-visible,.open:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+#tools{display:none;flex-wrap:wrap;gap:6px;align-items:center;width:100%}
+#pg{width:64px}#q{flex:1;min-width:120px}
+#msg{text-align:center;padding:40px 20px;line-height:1.6}
+#pages{overflow-x:auto;padding:10px}
+.p{position:relative;margin:0 auto 10px;background:#fff;box-shadow:0 1px 4px #0004;scroll-margin-top:170px}
+.p a{position:absolute}
+.p canvas{display:block;width:100%;height:100%}
+.night .p{filter:invert(.92) hue-rotate(180deg)}
+</style>
+</head>
+<body>
+<header>
+<label class="open">Open PDF<input type="file" id="file" accept="application/pdf,.pdf"></label>
+<span id="name"></span>
+<div id="tools">
+<input id="pg" type="number" min="1" aria-label="Page number"><span id="total"></span>
+<button id="out" aria-label="Zoom out">−</button><button id="in" aria-label="Zoom in">+</button>
+<button id="rot">Rotate</button><button id="night">Night</button>
+<input id="q" type="search" placeholder="Search words"><button id="find">Find next</button>
+</div>
+</header>
+<div id="msg" role="status">Tap “Open PDF” and choose a file from your device.<br>The file stays on your device.</div>
+<main id="pages"></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), box=$('pages');
+let doc,zoom=1,rot=0,cur=1,key,io,found=0,gen=0;
+const say=t=>{$('msg').textContent=t;$('msg').hidden=!t};
+
+$('file').onchange=e=>{
+  const f=e.target.files[0]; e.target.value='';
+  if(f)openFile(f);
+};
+async function openFile(f){
+  say('Opening…');
+  try{
+    let pass;
+    const task=pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false});
+    task.onPassword=(update,reason)=>ask(update,reason);
+    const d=await task.promise;
+    doc=d;key='pdf:'+f.name+f.size;rot=0;zoom=1;found=0;cur=1;
+    try{cur=Math.min(+localStorage.getItem(key)||1,d.numPages)}catch(e){}
+    $('name').textContent=f.name;
+    $('total').textContent='/ '+d.numPages;
+    $('pg').max=d.numPages;
+    $('tools').style.display='flex';
+    say('');
+    await layout();
+  }catch(err){say('This file could not be opened. Check that it is a PDF and try again.')}
+}
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+if(location.search.includes('shared'))(async()=>{
+  const r=await(await caches.open('shared')).match('file');
+  if(!r)return;
+  const b=await r.blob();
+  openFile(new File([b],decodeURIComponent(r.headers.get('x-name')||'document.pdf')));
+})();
+
+function ask(update,reason){
+  say(reason===2?'Wrong password. Try again: ':'This PDF has a password: ');
+  const i=document.createElement('input'),b=document.createElement('button');
+  i.type='password';b.textContent='Unlock';
+  b.onclick=()=>{say('Opening…');update(i.value)};
+  $('msg').append(i,b);
+}
+
+async function layout(){
+  const g=++gen;
+  if(io)io.disconnect();
+  const first=await doc.getPage(1);
+  if(g!==gen)return;
+  const base=first.getViewport({scale:1,rotation:(first.rotate+rot)%360});
+  const w=Math.min(document.documentElement.clientWidth-20,900)*zoom;
+  io=new IntersectionObserver(es=>es.forEach(x=>x.isIntersecting?draw(x.target,g,w):(x.target.replaceChildren(),x.target.busy=false)),{rootMargin:'800px 0px'});
+  box.replaceChildren();
+  for(let n=1;n<=doc.numPages;n++){
+    const d=document.createElement('div');
+    d.className='p';d.dataset.n=n;
+    d.style.width=w+'px';d.style.height=w*base.height/base.width+'px';
+    box.append(d);io.observe(d);
+  }
+  go(cur);
+}
+
+async function draw(el,g,w){
+  if(el.busy)return; el.busy=true;
+  const page=await doc.getPage(+el.dataset.n);
+  if(g!==gen)return;
+  const r=(page.rotate+rot)%360, b=page.getViewport({scale:1,rotation:r});
+  el.style.height=w*b.height/b.width+'px';
+  const s=Math.min(w/b.width*(devicePixelRatio||1),Math.sqrt(6e6/(b.width*b.height)));
+  const vp=page.getViewport({scale:s,rotation:r}), c=document.createElement('canvas');
+  c.width=vp.width;c.height=vp.height;
+  el.replaceChildren(c);
+  const v=page.getViewport({scale:1,rotation:r});
+  for(const n of await page.getAnnotations()){
+    if(n.subtype!=='Link'||!(n.url||n.dest))continue;
+    const [x1,y1,x2,y2]=v.convertToViewportRectangle(n.rect), a=document.createElement('a');
+    a.style.cssText=`left:${Math.min(x1,x2)/v.width*100}%;top:${Math.min(y1,y2)/v.height*100}%;width:${Math.abs(x2-x1)/v.width*100}%;height:${Math.abs(y2-y1)/v.height*100}%`;
+    a.setAttribute('aria-label',n.url||'Go to page');
+    if(n.url){a.href=n.url;a.target='_blank';a.rel='noopener noreferrer'}
+    else{a.href='#';a.onclick=async e=>{
+      e.preventDefault();
+      const d=typeof n.dest==='string'?await doc.getDestination(n.dest):n.dest;
+      if(d)go((typeof d[0]==='object'?await doc.getPageIndex(d[0]):d[0])+1);
+    }}
+    el.append(a);
+  }
+  await page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+}
+
+function go(n){
+  if(!doc)return;
+  cur=Math.max(1,Math.min(doc.numPages,n||1));
+  $('pg').value=cur;
+  box.children[cur-1]?.scrollIntoView();
+}
+
+addEventListener('scroll',()=>{
+  if(!doc)return;
+  const line=document.querySelector('header').getBoundingClientRect().bottom+40;
+  for(const el of box.children){
+    if(el.getBoundingClientRect().bottom>line){
+      cur=+el.dataset.n;
+      if(document.activeElement!==$('pg'))$('pg').value=cur;
+      try{localStorage.setItem(key,cur)}catch(e){}
+      break;
+    }
+  }
+},{passive:true});
+
+$('pg').onchange=e=>go(+e.target.value);
+$('in').onclick=()=>{zoom=Math.min(3,zoom+.25);layout()};
+$('out').onclick=()=>{zoom=Math.max(.5,zoom-.25);layout()};
+$('rot').onclick=()=>{rot=(rot+90)%360;layout()};
+$('night').onclick=()=>box.classList.toggle('night');
+
+$('find').onclick=async()=>{
+  const q=$('q').value.trim().toLowerCase(); if(!q||!doc)return;
+  const btn=$('find'); btn.disabled=true; btn.textContent='Searching…';
+  let hit=0;
+  for(let i=1;i<=doc.numPages&&!hit;i++){
+    const n=(found+i-1)%doc.numPages+1;
+    const t=await(await doc.getPage(n)).getTextContent();
+    if(t.items.map(x=>x.str).join('').toLowerCase().includes(q))hit=n;
+  }
+  btn.disabled=false;
+  if(hit){found=hit;go(hit);btn.textContent='Find next'}
+  else btn.textContent='Not found';
+};
+$('q').oninput=()=>{found=0;$('find').textContent='Find next'};
+</script>
+</body>
+</html>
